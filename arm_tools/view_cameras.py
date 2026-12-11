@@ -137,11 +137,12 @@ def main():
             panels = [panel(c, grid) for c in cams]
             cv2.imshow(WINDOW, np.hstack([img for img, _ in panels]))
             key = cv2.waitKey(15) & 0xFF
-            if key in (ord("q"), 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+            # คีย์บอร์ดไทยเกษมณี (หน้าต่าง OpenCV ส่งเป็นรหัส TIS-620): ๆ = 0xE6 (q), เ = 0xE0 (g), ห = 0xCB (s)
+            if key in (ord("q"), ord("Q"), 0xE6, 27) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 break
-            if key == ord("g"):
+            if key in (ord("g"), ord("G"), 0xE0):
                 grid = not grid
-            if key == ord("s"):
+            if key in (ord("s"), ord("S"), 0xCB):
                 OUT_DIR.mkdir(exist_ok=True)
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 for cam, (_, raw) in zip(cams, panels):
