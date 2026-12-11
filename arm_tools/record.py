@@ -21,6 +21,10 @@
                                   (นับรวมของเดิมใน notes ตอน --resume) แสดงสีเป้าบนจอ
                                   task ของ ep = --task-template ที่แทน {color} ด้วยสีนั้น (ใช้กับ SmolVLA)
                                   ตอนรอ Enter กด n = เปลี่ยนเป็นสีอื่น
+    --shuffle-layout           → (ใช้คู่กับ --targets 4 สี) สุ่มว่าลูกบาศก์สีไหนวางช่องไหนใน 4 ช่องกลาง
+                                  (TL TR BL BR ตามภาพกล้อง top) ทุก ep แล้ววาดผังมุมขวาล่างของจอ
+                                  ลูกสีเป้าจะวนไปทุกช่องเท่าๆ กัน → สีไม่ผูกกับตำแหน่ง · ผังไม่ซ้ำ ep ก่อน
+                                  ตอนรอ Enter กด l = สุ่มผังใหม่ (สีเป้าเดิม) · จดผังลง notes คอลัมน์ layout
     --task "..."               → task ตายตัวทั้ง dataset (เช่น ACT แยกชุดละสี)
     ไม่ใส่ทั้งคู่ = TASK เดิมตามสัญญาข้อมูล v1
 """
@@ -108,21 +112,29 @@ def open_dataset(args, follower) -> LeRobotDataset:
 
 NOTE_COLUMNS = ["episode_index", "scene", "recorded_at", "frames", "hz"]
 TARGET_COLUMNS = NOTE_COLUMNS + ["target", "task"]  # โหมดหลายสี
+LAYOUT_COLUMNS = TARGET_COLUMNS + ["layout"]  # โหมดหลายสี + สุ่มผังวางลูกบาศก์
 
 
 def notes_path(name: str) -> Path:
     return DATASETS_DIR / f"{name}_notes.csv"
 
 
-def check_notes_format(name: str, multi_color: bool) -> None:
-    """กัน notes เดิมกับโหมดใหม่ปนกัน (เช่น resume v1 ด้วย --targets)"""
+def notes_columns(multi_color: bool, layout: bool) -> list[str]:
+    if layout:
+        return LAYOUT_COLUMNS
+    return TARGET_COLUMNS if multi_color else NOTE_COLUMNS
+
+
+def check_notes_format(name: str, multi_color: bool, layout: bool = False) -> None:
+    """กัน notes เดิมกับโหมดใหม่ปนกัน (เช่น resume v1 ด้วย --targets หรือ resume pilot ด้วย --shuffle-layout)"""
     path = notes_path(name)
     if not path.exists():
         return
     with path.open(encoding="utf-8") as f:
         header = next(csv.reader(f), [])
-    if header and header != (TARGET_COLUMNS if multi_color else NOTE_COLUMNS):
-        mode = "หลายสี (--targets)" if multi_color else "สีเดียว"
+    if header and header != notes_columns(multi_color, layout):
+        mode = ("หลายสี + สุ่มผัง (--shuffle-layout)" if layout
+                else "หลายสี (--targets)" if multi_color else "สีเดียว")
         raise SystemExit(f"❌ notes เดิม {path.name} มีคอลัมน์ {header} ไม่ตรงกับโหมด{mode}")
 
 
@@ -144,23 +156,99 @@ def pick_target(counts: dict[str, int], exclude: str | None = None) -> str:
     return random.choice([c for c, n in pool.items() if n == low])
 
 
+# ---------- สุ่มผังวางลูกบาศก์ (--shuffle-layout) ----------
+# 4 ช่องกลางโต๊ะ เรียกตามภาพกล้อง top: T = บน, B = ล่าง, L = ซ้าย, R = ขวา
+SLOTS = ["TL", "TR", "BL", "BR"]
+
+
+def layout_to_text(layout: dict[str, str]) -> str:
+    """{'TL': 'blue', ...} → 'TL:blue TR:yellow BL:red BR:green' (รูปแบบที่จดใน notes)"""
+    return " ".join(f"{s}:{layout[s]}" for s in SLOTS)
+
+
+def text_to_layout(text: str) -> dict[str, str]:
+    return dict(part.split(":", 1) for part in text.split()) if text else {}
+
+
+def target_slot_counts(name: str, colors: list[str]) -> dict[str, dict[str, int]]:
+    """จาก notes: สีเป้าแต่ละสีเคยอยู่ช่องไหนกี่ครั้ง (ใช้ตอน --resume ให้ยังสมดุล)"""
+    counts = {c: {s: 0 for s in SLOTS} for c in colors}
+    path = notes_path(name)
+    if path.exists():
+        with path.open(encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                target = row.get("target")
+                layout = text_to_layout(row.get("layout") or "")
+                slot = next((s for s, c in layout.items() if c == target), None)
+                if target in counts and slot in counts[target]:
+                    counts[target][slot] += 1
+    return counts
+
+
+def pick_layout(target: str, colors: list[str], slot_counts: dict[str, dict[str, int]],
+                previous: dict[str, str] | None = None) -> dict[str, str]:
+    """สีเป้าไปช่องที่สีนี้เคยอยู่น้อยที่สุด (เสมอกันสุ่ม) · สีอื่นสุ่มลงช่องที่เหลือ · ไม่ซ้ำผังก่อนหน้า"""
+    per_slot = slot_counts[target]
+    low = min(per_slot.values())
+    target_slot = random.choice([s for s, n in per_slot.items() if n == low])
+    others = [c for c in colors if c != target]
+    free = [s for s in SLOTS if s != target_slot]
+    for _ in range(50):
+        random.shuffle(others)
+        layout = {target_slot: target, **dict(zip(free, others))}
+        if layout != previous:
+            break
+    return {s: layout[s] for s in SLOTS}
+
+
+# BGR สำหรับวาดผังบนจอ
+DRAW_COLORS = {"red": (40, 40, 230), "yellow": (0, 220, 255), "green": (40, 170, 40), "blue": (230, 120, 0)}
+
+
+def draw_layout(view, layout: dict[str, str], target: str | None) -> None:
+    """วาดผัง 2×2 ที่มุมขวาล่างของจอ (ทับภาพ top · เฉพาะหน้าจอ ไม่ได้เข้า dataset)"""
+    cell, gap = 60, 8
+    h, w = view.shape[:2]
+    x0, y0 = w - 2 * cell - gap - 20, h - 2 * cell - gap - 20
+    cv2.rectangle(view, (x0 - 10, y0 - 40), (w - 10, h - 10), (40, 40, 40), -1)
+    cv2.putText(view, "PLACE (top view)", (x0 - 5, y0 - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                (255, 255, 255), 1, cv2.LINE_AA)
+    for i, slot in enumerate(SLOTS):
+        r, c = divmod(i, 2)
+        x, y = x0 + c * (cell + gap), y0 + r * (cell + gap)
+        color = layout[slot]
+        cv2.rectangle(view, (x, y), (x + cell, y + cell), DRAW_COLORS.get(color, (160, 160, 160)), -1)
+        if color == target:
+            cv2.rectangle(view, (x - 4, y - 4), (x + cell + 4, y + cell + 4), (255, 255, 255), 3)
+        cv2.putText(view, color[0].upper(), (x + 18, y + 42), cv2.FONT_HERSHEY_SIMPLEX, 1.2,
+                    (0, 0, 0), 3, cv2.LINE_AA)
+
+
 def append_note(name: str, episode_index: int, scene: str, frames: int, hz: float,
-                target: str | None = None, task: str | None = None) -> None:
+                target: str | None = None, task: str | None = None, layout: str | None = None) -> None:
     path = notes_path(name)
     new = not path.exists()
     with path.open("a", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         if new:
-            w.writerow(TARGET_COLUMNS if target else NOTE_COLUMNS)
+            w.writerow(notes_columns(bool(target), layout is not None))
         row = [episode_index, scene, datetime.now().isoformat(timespec="seconds"), frames, f"{hz:.1f}"]
-        w.writerow(row + [target, task] if target else row)
+        if target:
+            row += [target, task]
+        if layout is not None:
+            row.append(layout)
+        w.writerow(row)
 
 
 # ---------- จอภาพ + ปุ่ม ----------
 
-def show(obs, lines: list[str], color=(255, 255, 255), big: str | None = None) -> None:
-    """แสดงภาพ gripper | top คู่กัน พร้อมข้อความ (ภาพจาก LeRobot เป็น RGB → แปลงเป็น BGR เฉพาะตอนแสดง)"""
+def show(obs, lines: list[str], color=(255, 255, 255), big: str | None = None,
+         layout: dict[str, str] | None = None, target: str | None = None) -> None:
+    """แสดงภาพ gripper | top คู่กัน พร้อมข้อความ (ภาพจาก LeRobot เป็น RGB → แปลงเป็น BGR เฉพาะตอนแสดง)
+    view เป็นสำเนา → สิ่งที่วาดไม่เข้า dataset"""
     view = cv2.cvtColor(np.hstack([obs["gripper"], obs["top"]]), cv2.COLOR_RGB2BGR)
+    if layout:
+        draw_layout(view, layout, target)
     for i, text in enumerate(lines):
         y = 30 + i * 30
         cv2.putText(view, text, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4, cv2.LINE_AA)
@@ -170,20 +258,27 @@ def show(obs, lines: list[str], color=(255, 255, 255), big: str | None = None) -
     cv2.imshow(WINDOW, view)
 
 
-# ปุ่มเดียวกันบนคีย์บอร์ดภาษาไทย (เกษมณี): R = พ, Q = ๆ
-KEY_MAP = {"\r": "enter", "\n": "enter", "r": "r", "พ": "r", "q": "q", "ๆ": "q", "n": "n", "ื": "n"}
+# ปุ่มเดียวกันบนคีย์บอร์ดภาษาไทย (เกษมณี): R = พ, Q = ๆ, N = ื, L = ส
+KEY_MAP = {"\r": "enter", "\n": "enter", "r": "r", "พ": "r", "q": "q", "ๆ": "q", "n": "n", "ื": "n",
+           "l": "l", "ส": "l"}
 
 
 def read_key() -> str | None:
-    """อ่านปุ่มจากหน้าต่างภาพ (cv2) หรือ terminal (msvcrt) · คืน 'enter', 'r', 'q', 'n' หรือ None
-    รับได้ทั้งคีย์บอร์ดภาษาอังกฤษและไทย"""
+    """อ่านปุ่มจากหน้าต่างภาพ (cv2) หรือ terminal (msvcrt) · คืน 'enter', 'r', 'q', 'n', 'l' หรือ None
+    รับได้ทั้งคีย์บอร์ดภาษาอังกฤษและไทย (ลืมเปลี่ยนภาษาก็กดได้) และ Caps Lock"""
     k = cv2.waitKeyEx(1)  # ต้องเรียกทุกเฟรมเพื่อให้หน้าต่างภาพอัปเดตด้วย
     ch = None
     if k != -1:
-        try:
-            ch = chr(k & 0xFFFF)  # อักษรไทยมีรหัสเกิน 255 จึงไม่ตัดเหลือ 8 บิต
-        except ValueError:
-            ch = None
+        code = k & 0xFFFF
+        if 0xA1 <= code <= 0xFB:
+            # หน้าต่าง OpenCV เป็นแบบ ANSI → ตัวอักษรไทยมาเป็นรหัส TIS-620 (cp874) ไม่ใช่ Unicode
+            # (ทดสอบ 2026-12-08: พ → 0xBE, ๆ → 0xE6) จึงต้องแปลงกลับก่อนเทียบ KEY_MAP
+            ch = bytes([code]).decode("cp874", errors="ignore") or None
+        else:
+            try:
+                ch = chr(code)
+            except ValueError:
+                ch = None
     elif msvcrt.kbhit():
         ch = msvcrt.getwch()
     return KEY_MAP.get(ch.lower()) if ch else None
@@ -233,23 +328,31 @@ def record_session(args, leader, follower, dataset) -> None:
     last_msg = ""  # ข้อความผลของ episode ก่อน แสดงบนหน้าต่างภาพตอนรอ
     colors = args.targets
     counts = target_counts(args.name, colors) if colors else {}
+    use_layout = args.shuffle_layout
+    slot_counts = target_slot_counts(args.name, colors) if use_layout else {}
     color = None  # สีเป้าของ ep นี้ (คงเดิมถ้ากด r อัดใหม่)
+    layout = None  # ผังวางลูกบาศก์ของ ep นี้ (คงเดิมถ้ากด r อัดใหม่)
+    prev_layout = None  # ผังของ ep ที่บันทึกล่าสุด (กันสุ่มได้ซ้ำ)
     while dataset.num_episodes < target:
         ep = dataset.num_episodes
         label = f"EP {ep} ({ep - target + args.episodes + 1}/{args.episodes})"
         if colors and color is None:
             color = pick_target(counts)
+        if use_layout and layout is None:
+            layout = pick_layout(color, colors, slot_counts, prev_layout)
         task = args.task_template.format(color=color) if colors else args.task
         big_target = color.upper() if color else None
         count_text = "  ".join(f"{c}:{n}" for c, n in counts.items())
+        layout_keys = ", L new layout" if use_layout else ""
 
         # รอ Enter (teleop ทำงาน ไม่บันทึก) — ใช้ช่วงนี้จัดฉาก/พาแขนกลับท่าเริ่ม
         while True:
             t0 = time.perf_counter()
             obs, _ = tick(leader, follower)
             if colors:
-                show(obs, [f"{label} TARGET = {big_target} - ENTER start, N other color, Q quit",
-                           f"{scene}  saved {count_text}", last_msg], big=big_target)
+                show(obs, [f"{label} TARGET = {big_target} - ENTER start, N other color{layout_keys}, Q quit",
+                           f"{scene}  saved {count_text}", last_msg], big=big_target,
+                     layout=layout, target=color)
             else:
                 show(obs, [f"{label} READY - ENTER start, Q quit", scene, last_msg])
             key = read_key()
@@ -261,6 +364,10 @@ def record_session(args, leader, follower, dataset) -> None:
                 color = pick_target(counts, exclude=color)
                 task = args.task_template.format(color=color)
                 big_target = color.upper()
+                if use_layout:  # สีเป้าเปลี่ยน → จัดผังใหม่ให้ช่องของสีเป้ายังสมดุล
+                    layout = pick_layout(color, colors, slot_counts, prev_layout)
+            if key == "l" and use_layout:
+                layout = pick_layout(color, colors, slot_counts, layout)
             pace(t0)
 
         # นับถอยหลัง
@@ -269,7 +376,7 @@ def record_session(args, leader, follower, dataset) -> None:
             t0 = time.perf_counter()
             obs, _ = tick(leader, follower)
             show(obs, [f"{label} starting..." + (f" TARGET = {big_target}" if colors else ""), scene],
-                 big=str(int(left) + 1))
+                 big=str(int(left) + 1), layout=layout, target=color)
             if read_key() == "q":
                 return
             pace(t0)
@@ -305,7 +412,8 @@ def record_session(args, leader, follower, dataset) -> None:
 
         hz = frames / (time.perf_counter() - start)
         dataset.save_episode()
-        append_note(args.name, ep, args.scene, frames, hz, target=color, task=task if colors else None)
+        append_note(args.name, ep, args.scene, frames, hz, target=color, task=task if colors else None,
+                    layout=layout_to_text(layout) if use_layout else None)
         warn = f"  ⚠️ ต่ำกว่า {LOW_HZ_WARNING:.0f} Hz" if hz < LOW_HZ_WARNING else ""
         stale = f", กล้องสะดุด {stale_count} ครั้ง" if stale_count else ""
         tgt = f" [{color}]" if colors else ""
@@ -314,6 +422,10 @@ def record_session(args, leader, follower, dataset) -> None:
                     + (f", cam stalls {stale_count}" if stale_count else ""))
         if colors:
             counts[color] += 1
+        if use_layout:
+            slot_counts[color][next(s for s, c in layout.items() if c == color)] += 1
+            prev_layout, layout = layout, None
+        if colors:
             color = None
 
 
@@ -329,6 +441,8 @@ def main() -> None:
     p.add_argument("--targets", default="", help="โหมดหลายสี เช่น red,yellow,blue (สุ่มสีเป้าต่อ ep แบบสมดุล)")
     p.add_argument("--task-template", default="pick the {color} cube and put it in the {color} box",  # สัญญา v2
                    help="task ของโหมดหลายสี ต้องมี {color}")
+    p.add_argument("--shuffle-layout", action="store_true",
+                   help="สุ่มช่องวางลูกบาศก์ 4 สีทุก ep (ต้องใช้กับ --targets 4 สี) แสดงผังบนจอ + จดลง notes")
     p.add_argument("--leader-port", default="COM3")
     p.add_argument("--leader-id", default="my_leader_arm")
     p.add_argument("--follower-port", default="COM7")
@@ -344,7 +458,9 @@ def main() -> None:
             raise SystemExit("❌ --task-template ต้องมี {color}")
         if args.task != TASK:
             raise SystemExit("❌ ใช้ --task กับ --targets พร้อมกันไม่ได้")
-    check_notes_format(args.name, bool(args.targets))  # เช็กก่อนต่อแขน
+    if args.shuffle_layout and len(args.targets) != len(SLOTS):
+        raise SystemExit(f"❌ --shuffle-layout ต้องใช้กับ --targets {len(SLOTS)} สีพอดี (มี {len(SLOTS)} ช่องวาง)")
+    check_notes_format(args.name, bool(args.targets), args.shuffle_layout)  # เช็กก่อนต่อแขน
 
     leader, follower = make_devices(args)
     torque_on = False
